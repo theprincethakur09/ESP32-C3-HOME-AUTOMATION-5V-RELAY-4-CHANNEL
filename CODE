@@ -1,0 +1,2432 @@
+/*
+   ============================================================
+   ESP32-C3 RELAY + SHT30 + MQTT
+   5-WIFI CONFIGURATION + LIVE SSID AUTOCOMPLETE
+   ============================================================
+
+   Board:
+   Adafruit QT Py ESP32-C3
+
+   ESP32 Core:
+   3.3.11
+
+   PINOUT
+   ------------------------------------------------------------
+   SHT30 SDA       GPIO4
+   SHT30 SCL       GPIO5
+
+   Relay 1        GPIO6
+   Relay 2        GPIO7
+   Relay 3        GPIO18
+   Relay 4        GPIO19
+
+   Setup Button   GPIO10
+   Status LED     GPIO3
+
+   Relay type:
+   ACTIVE LOW
+
+   LED:
+   SETUP MODE       = ON
+   WIFI CONNECTED   = BLINK
+   WIFI DISCONNECTED= OFF
+   ============================================================
+*/
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <Preferences.h>
+
+#include <WiFiClientSecure.h>
+#include <PubSubClient.h>
+
+#include <Wire.h>
+#include <Adafruit_SHT31.h>
+
+
+// ============================================================
+// PIN DEFINITIONS
+// ============================================================
+
+#define SHT30_SDA_PIN       4
+#define SHT30_SCL_PIN       5
+
+#define RELAY1_PIN          6
+#define RELAY2_PIN          7
+#define RELAY3_PIN          18
+#define RELAY4_PIN          19
+
+#define SETUP_BUTTON_PIN    10
+#define LED_PIN             3
+
+
+// ============================================================
+// RELAY PINS
+// ============================================================
+
+const int relayPins[4] = {
+  RELAY1_PIN,
+  RELAY2_PIN,
+  RELAY3_PIN,
+  RELAY4_PIN
+};
+
+
+// ============================================================
+// MQTT TOPICS
+// ============================================================
+
+const char* relayTopics[4] = {
+  "home/relay1",
+  "home/relay2",
+  "home/relay3",
+  "home/relay4"
+};
+
+const char* temperatureTopic =
+  "home/sensor-temp";
+
+const char* humidityTopic =
+  "home/sensor-humidity";
+
+
+// ============================================================
+// HIVEMQ CONFIGURATION
+// ============================================================
+
+const char* mqtt_server =
+  "9be30a1feb4d439297ebac9956867714.s1.eu.hivemq.cloud";
+
+const int mqtt_port = 8883;
+
+
+// PUT YOUR HIVEMQ CREDENTIALS HERE
+const char* mqtt_user =
+  "abhi1234";
+
+const char* mqtt_pass =
+  "Abhijeet@10";
+
+
+// ============================================================
+// OBJECTS
+// ============================================================
+
+WebServer server(80);
+
+DNSServer dnsServer;
+
+Preferences preferences;
+
+WiFiClientSecure espClient;
+
+PubSubClient mqttClient(espClient);
+
+Adafruit_SHT31 sht30 =
+  Adafruit_SHT31();
+
+
+// ============================================================
+// WIFI CONFIGURATION
+// ============================================================
+
+#define MAX_WIFI 5
+
+String savedSSID[MAX_WIFI];
+String savedPASS[MAX_WIFI];
+
+
+// ============================================================
+// SETUP MODE
+// ============================================================
+
+bool setupMode = false;
+
+unsigned long setupStartTime = 0;
+
+const unsigned long SETUP_TIMEOUT =
+  120000UL;
+
+
+// ============================================================
+// BUTTON
+// ============================================================
+
+bool lastButtonState = LOW;
+
+
+// ============================================================
+// LED
+// ============================================================
+
+unsigned long lastLEDBlink =
+  0;
+
+bool ledState = false;
+
+const unsigned long LED_BLINK_INTERVAL =
+  500;
+
+
+// ============================================================
+// WIFI RECONNECT
+// ============================================================
+
+unsigned long lastWiFiAttempt =
+  0;
+
+const unsigned long WIFI_RETRY_INTERVAL =
+  15000;
+
+
+// ============================================================
+// MQTT
+// ============================================================
+
+unsigned long lastMQTTAttempt =
+  0;
+
+const unsigned long MQTT_RETRY_INTERVAL =
+  5000;
+
+
+// ============================================================
+// SHT30
+// ============================================================
+
+bool sht30Available = false;
+
+unsigned long lastSensorRead =
+  0;
+
+const unsigned long sensorInterval =
+  10000;
+
+
+// ============================================================
+// FUNCTION PROTOTYPES
+// ============================================================
+
+void updateLED();
+
+void setupMQTT();
+
+bool connectMQTT();
+
+void mqttCallback(
+  char* topic,
+  byte* payload,
+  unsigned int length
+);
+
+void relayWrite(
+  int index,
+  bool state
+);
+
+void publishSensorData();
+
+void loadWiFiCredentials();
+
+void saveWiFiCredentials();
+
+bool connectToSavedWiFi();
+
+bool connectToSingleWiFi(
+  String ssid,
+  String password
+);
+
+void startSetupPortal();
+
+void stopSetupPortal();
+
+void checkSetupButton();
+
+void handleRoot();
+
+void handleScanStart();
+
+void handleScanResults();
+
+void handleSave();
+
+
+// ============================================================
+// HTML SETUP PAGE
+// ============================================================
+
+const char SETUP_HTML[] PROGMEM = R"rawliteral(
+
+<!DOCTYPE html>
+
+<html>
+
+<head>
+
+<meta name="viewport"
+content="width=device-width,initial-scale=1">
+
+<title>ESP32 WiFi Setup</title>
+
+<style>
+
+* {
+  box-sizing:border-box;
+}
+
+body {
+  margin:0;
+  font-family:Arial,sans-serif;
+  background:#f3f4f6;
+  color:#111827;
+}
+
+.container {
+  max-width:500px;
+  margin:auto;
+  padding:20px;
+}
+
+.card {
+  background:white;
+  border-radius:18px;
+  padding:22px;
+  box-shadow:
+    0 5px 25px rgba(0,0,0,.08);
+}
+
+h1 {
+  margin-top:0;
+  font-size:24px;
+}
+
+.subtitle {
+  color:#6b7280;
+  font-size:14px;
+  margin-bottom:20px;
+}
+
+.wifi-card {
+  border:1px solid #e5e7eb;
+  border-radius:14px;
+  padding:15px;
+  margin-top:15px;
+  background:#fafafa;
+}
+
+.wifi-title {
+  font-weight:bold;
+  margin-bottom:10px;
+}
+
+input {
+  width:100%;
+  padding:13px;
+  border:1px solid #d1d5db;
+  border-radius:10px;
+  font-size:16px;
+  margin-bottom:8px;
+}
+
+input:focus {
+  outline:none;
+  border-color:#2563eb;
+}
+
+.suggestions {
+  background:white;
+  border:1px solid #d1d5db;
+  border-radius:10px;
+  overflow:hidden;
+  display:none;
+  margin-bottom:10px;
+}
+
+.suggestion {
+  padding:12px;
+  border-bottom:1px solid #eee;
+  cursor:pointer;
+}
+
+.suggestion:hover {
+  background:#eff6ff;
+}
+
+button {
+  width:100%;
+  padding:13px;
+  border:none;
+  border-radius:10px;
+  font-size:16px;
+  cursor:pointer;
+  margin-top:8px;
+}
+
+.add {
+  background:#e0f2fe;
+  color:#0369a1;
+}
+
+.remove {
+  background:#fee2e2;
+  color:#b91c1c;
+}
+
+.save {
+  background:#2563eb;
+  color:white;
+  margin-top:20px;
+}
+
+.scan-status {
+  font-size:13px;
+  color:#6b7280;
+  margin:8px 0;
+}
+
+.info {
+  background:#eff6ff;
+  padding:12px;
+  border-radius:10px;
+  font-size:13px;
+  margin-bottom:15px;
+}
+
+.hidden {
+  display:none;
+}
+
+</style>
+
+</head>
+
+
+<body>
+
+<div class="container">
+
+<div class="card">
+
+<h1>ESP32 Wi-Fi Setup</h1>
+
+<div class="subtitle">
+Configure up to 5 Wi-Fi networks
+</div>
+
+<div class="info">
+Start typing the Wi-Fi name.
+Nearby networks will appear automatically.
+</div>
+
+<form id="wifiForm">
+
+<div id="wifiList">
+
+</div>
+
+<button
+type="button"
+class="add"
+onclick="addWifi()">
+
+＋ Add Wi-Fi
+
+</button>
+
+<button
+type="button"
+class="save"
+onclick="saveConfig()">
+
+Save & Connect
+
+</button>
+
+</form>
+
+</div>
+
+</div>
+
+
+<script>
+
+let wifiCount = 0;
+
+let scanResults = [];
+
+
+// ======================================================
+// ADD WIFI
+// ======================================================
+
+function addWifi(
+  ssid = "",
+  password = ""
+) {
+
+  if (wifiCount >= 5) {
+
+    alert("Maximum 5 Wi-Fi networks allowed");
+
+    return;
+  }
+
+  wifiCount++;
+
+  const index = wifiCount;
+
+  const div =
+    document.createElement("div");
+
+  div.className = "wifi-card";
+
+  div.id =
+    "wifiCard" + index;
+
+  div.innerHTML = `
+
+    <div class="wifi-title">
+      Wi-Fi ${index}
+    </div>
+
+    <input
+      type="text"
+      id="ssid${index}"
+      placeholder="Type Wi-Fi name..."
+      autocomplete="off"
+      value="${ssid}"
+      oninput="ssidChanged(${index})"
+      onfocus="startScan(${index})"
+    >
+
+    <div
+      id="suggestions${index}"
+      class="suggestions">
+    </div>
+
+    <input
+      type="password"
+      id="pass${index}"
+      placeholder="Wi-Fi password"
+      value="${password}"
+    >
+
+    ${
+      index > 1
+      ?
+      `<button
+        type="button"
+        class="remove"
+        onclick="removeWifi(${index})">
+        Remove Wi-Fi ${index}
+      </button>`
+      :
+      ""
+    }
+
+  `;
+
+  document
+    .getElementById("wifiList")
+    .appendChild(div);
+}
+
+
+// ======================================================
+// REMOVE WIFI
+// ======================================================
+
+function removeWifi(index) {
+
+  const card =
+    document.getElementById(
+      "wifiCard" + index
+    );
+
+  if (card) {
+
+    card.remove();
+
+  }
+
+}
+
+
+// ======================================================
+// START WIFI SCAN
+// ======================================================
+
+function startScan(index) {
+
+  fetch("/scanStart")
+    .then(() => {
+
+      setTimeout(
+        () => getScanResults(index),
+        500
+      );
+
+    })
+    .catch(() => {});
+
+}
+
+
+// ======================================================
+// GET SCAN RESULTS
+// ======================================================
+
+function getScanResults(index) {
+
+  fetch("/scanResults")
+
+    .then(response =>
+      response.json()
+    )
+
+    .then(data => {
+
+      if (data.status === "scanning") {
+
+        setTimeout(
+          () => getScanResults(index),
+          400
+        );
+
+        return;
+      }
+
+      scanResults =
+        data.networks || [];
+
+      refreshSuggestions(index);
+
+    })
+
+    .catch(() => {});
+
+}
+
+
+// ======================================================
+// SSID CHANGED
+// ======================================================
+
+function ssidChanged(index) {
+
+  refreshSuggestions(index);
+
+}
+
+
+// ======================================================
+// SHOW MATCHING SSIDS
+// ======================================================
+
+function refreshSuggestions(index) {
+
+  const input =
+    document.getElementById(
+      "ssid" + index
+    );
+
+  const box =
+    document.getElementById(
+      "suggestions" + index
+    );
+
+  if (!input || !box) return;
+
+  const search =
+    input.value
+      .trim()
+      .toLowerCase();
+
+  if (search.length === 0) {
+
+    box.style.display = "none";
+
+    return;
+  }
+
+  const matches =
+    scanResults.filter(
+      name =>
+        name.toLowerCase()
+          .includes(search)
+    );
+
+  if (matches.length === 0) {
+
+    box.innerHTML =
+      "<div class='suggestion'>No matching Wi-Fi found</div>";
+
+    box.style.display = "block";
+
+    return;
+  }
+
+  box.innerHTML = "";
+
+  matches.forEach(
+    name => {
+
+      const item =
+        document.createElement("div");
+
+      item.className =
+        "suggestion";
+
+      item.textContent =
+        name;
+
+      item.onclick =
+        function() {
+
+          input.value =
+            name;
+
+          box.style.display =
+            "none";
+
+        };
+
+      box.appendChild(item);
+
+    }
+  );
+
+  box.style.display =
+    "block";
+}
+
+
+// ======================================================
+// SAVE
+// ======================================================
+
+function saveConfig() {
+
+  const data =
+    new URLSearchParams();
+
+  for (
+    let i = 1;
+    i <= 5;
+    i++
+  ) {
+
+    const ssid =
+      document.getElementById(
+        "ssid" + i
+      );
+
+    const pass =
+      document.getElementById(
+        "pass" + i
+      );
+
+    if (ssid) {
+
+      data.append(
+        "ssid" + (i - 1),
+        ssid.value
+      );
+
+      data.append(
+        "pass" + (i - 1),
+        pass ? pass.value : ""
+      );
+
+    }
+
+  }
+
+  fetch(
+    "/save",
+    {
+      method:"POST",
+      headers:{
+        "Content-Type":
+          "application/x-www-form-urlencoded"
+      },
+      body:data.toString()
+    }
+  )
+
+  .then(
+    response =>
+      response.text()
+  )
+
+  .then(
+    message => {
+
+      alert(message);
+
+    }
+  )
+
+  .catch(
+    error => {
+
+      alert(
+        "Save failed"
+      );
+
+    }
+  );
+
+}
+
+
+// ======================================================
+// START WITH ONE WIFI
+// ======================================================
+
+addWifi();
+
+</script>
+
+</body>
+
+</html>
+
+)rawliteral";
+
+
+// ============================================================
+// UPDATE LED
+// ============================================================
+
+void updateLED() {
+
+  // ----------------------------------------------------------
+  // SETUP MODE
+  // ----------------------------------------------------------
+
+  if (setupMode) {
+
+    digitalWrite(
+      LED_PIN,
+      HIGH
+    );
+
+    return;
+  }
+
+
+  // ----------------------------------------------------------
+  // WIFI DISCONNECTED
+  // ----------------------------------------------------------
+
+  if (
+    WiFi.status() != WL_CONNECTED
+  ) {
+
+    digitalWrite(
+      LED_PIN,
+      LOW
+    );
+
+    return;
+  }
+
+
+  // ----------------------------------------------------------
+  // WIFI CONNECTED
+  // BLINK LED
+  // ----------------------------------------------------------
+
+  if (
+    millis() - lastLEDBlink >=
+    LED_BLINK_INTERVAL
+  ) {
+
+    lastLEDBlink =
+      millis();
+
+    ledState =
+      !ledState;
+
+    digitalWrite(
+      LED_PIN,
+      ledState
+    );
+  }
+}
+
+
+// ============================================================
+// LOAD WIFI CREDENTIALS
+// ============================================================
+
+void loadWiFiCredentials() {
+
+  preferences.begin(
+    "wifi-config",
+    true
+  );
+
+  for (
+    int i = 0;
+    i < MAX_WIFI;
+    i++
+  ) {
+
+    String ssidKey =
+      "ssid" + String(i);
+
+    String passKey =
+      "pass" + String(i);
+
+    savedSSID[i] =
+      preferences.getString(
+        ssidKey.c_str(),
+        ""
+      );
+
+    savedPASS[i] =
+      preferences.getString(
+        passKey.c_str(),
+        ""
+      );
+  }
+
+  preferences.end();
+}
+
+
+// ============================================================
+// SAVE WIFI CREDENTIALS
+// ============================================================
+
+void saveWiFiCredentials() {
+
+  preferences.begin(
+    "wifi-config",
+    false
+  );
+
+  for (
+    int i = 0;
+    i < MAX_WIFI;
+    i++
+  ) {
+
+    String ssidKey =
+      "ssid" + String(i);
+
+    String passKey =
+      "pass" + String(i);
+
+    preferences.putString(
+      ssidKey.c_str(),
+      savedSSID[i]
+    );
+
+    preferences.putString(
+      passKey.c_str(),
+      savedPASS[i]
+    );
+  }
+
+  preferences.end();
+}
+
+
+// ============================================================
+// CONNECT TO ONE WIFI
+// ============================================================
+
+bool connectToSingleWiFi(
+  String ssid,
+  String password
+) {
+
+  if (ssid.length() == 0) {
+
+    return false;
+  }
+
+  Serial.println();
+  Serial.print(
+    "Trying WiFi: "
+  );
+
+  Serial.println(
+    ssid
+  );
+
+  WiFi.disconnect();
+
+  delay(300);
+
+  WiFi.begin(
+    ssid.c_str(),
+    password.c_str()
+  );
+
+
+  unsigned long startTime =
+    millis();
+
+
+  while (
+    millis() - startTime <
+    10000
+  ) {
+
+    updateLED();
+
+    if (
+      WiFi.status() ==
+      WL_CONNECTED
+    ) {
+
+      Serial.println(
+        "WiFi connected!"
+      );
+
+      Serial.print(
+        "IP: "
+      );
+
+      Serial.println(
+        WiFi.localIP()
+      );
+
+      return true;
+    }
+
+    delay(100);
+  }
+
+
+  Serial.println(
+    "WiFi connection failed"
+  );
+
+  return false;
+}
+
+
+// ============================================================
+// CONNECT TO SAVED WIFI
+// ============================================================
+
+bool connectToSavedWiFi() {
+
+  loadWiFiCredentials();
+
+
+  for (
+    int i = 0;
+    i < MAX_WIFI;
+    i++
+  ) {
+
+    if (
+      savedSSID[i].length() == 0
+    ) {
+
+      continue;
+    }
+
+
+    Serial.print(
+      "Wi-Fi "
+    );
+
+    Serial.print(
+      i + 1
+    );
+
+    Serial.print(
+      ": "
+    );
+
+    Serial.println(
+      savedSSID[i]
+    );
+
+
+    if (
+      connectToSingleWiFi(
+        savedSSID[i],
+        savedPASS[i]
+      )
+    ) {
+
+      return true;
+    }
+  }
+
+
+  Serial.println();
+  Serial.println(
+    "No saved Wi-Fi connected."
+  );
+
+  return false;
+}
+
+
+// ============================================================
+// START SETUP PORTAL
+// ============================================================
+
+void startSetupPortal() {
+
+  setupMode = true;
+
+  setupStartTime =
+    millis();
+
+
+  updateLED();
+
+
+  WiFi.disconnect();
+
+  delay(200);
+
+
+  WiFi.mode(
+    WIFI_AP_STA
+  );
+
+
+  WiFi.softAP(
+    "ESP32-RX-Setup",
+    "12345678"
+  );
+
+
+  Serial.println();
+  Serial.println(
+    "===================================="
+  );
+
+  Serial.println(
+    "ESP32 SETUP MODE"
+  );
+
+  Serial.println(
+    "WiFi: ESP32-RX-Setup"
+  );
+
+  Serial.println(
+    "Password: 12345678"
+  );
+
+  Serial.println(
+    "Open: http://192.168.4.1"
+  );
+
+  Serial.println(
+    "===================================="
+  );
+
+
+  dnsServer.start(
+    53,
+    "*",
+    WiFi.softAPIP()
+  );
+
+
+  server.on(
+    "/",
+    HTTP_GET,
+    handleRoot
+  );
+
+
+  server.on(
+    "/scanStart",
+    HTTP_GET,
+    handleScanStart
+  );
+
+
+  server.on(
+    "/scanResults",
+    HTTP_GET,
+    handleScanResults
+  );
+
+
+  server.on(
+    "/save",
+    HTTP_POST,
+    handleSave
+  );
+
+
+  server.onNotFound(
+    []() {
+
+      server.sendHeader(
+        "Location",
+        "/"
+      );
+
+      server.send(
+        302,
+        "text/plain",
+        ""
+      );
+    }
+  );
+
+
+  server.begin();
+
+}
+
+
+// ============================================================
+// STOP SETUP PORTAL
+// ============================================================
+
+void stopSetupPortal() {
+
+  dnsServer.stop();
+
+  server.stop();
+
+  WiFi.softAPdisconnect(
+    true
+  );
+
+  setupMode = false;
+
+  digitalWrite(
+    LED_PIN,
+    LOW
+  );
+}
+
+
+// ============================================================
+// ROOT PAGE
+// ============================================================
+
+void handleRoot() {
+
+  server.send(
+    200,
+    "text/html",
+    SETUP_HTML
+  );
+}
+
+
+// ============================================================
+// START SCAN
+// ============================================================
+
+void handleScanStart() {
+
+  int scanStatus =
+    WiFi.scanComplete();
+
+
+  if (
+    scanStatus == WIFI_SCAN_RUNNING
+  ) {
+
+    server.send(
+      200,
+      "text/plain",
+      "scanning"
+    );
+
+    return;
+  }
+
+
+  if (
+    scanStatus >= 0
+  ) {
+
+    WiFi.scanDelete();
+  }
+
+
+  WiFi.scanNetworks(
+    true,
+    true
+  );
+
+
+  server.send(
+    200,
+    "text/plain",
+    "started"
+  );
+}
+
+
+// ============================================================
+// SCAN RESULTS
+// ============================================================
+
+void handleScanResults() {
+
+  int count =
+    WiFi.scanComplete();
+
+
+  if (
+    count == WIFI_SCAN_RUNNING
+  ) {
+
+    server.send(
+      200,
+      "application/json",
+      "{\"status\":\"scanning\"}"
+    );
+
+    return;
+  }
+
+
+  if (
+    count < 0
+  ) {
+
+    server.send(
+      200,
+      "application/json",
+      "{\"status\":\"scanning\"}"
+    );
+
+    return;
+  }
+
+
+  String json =
+    "{\"status\":\"done\",\"networks\":[";
+
+
+  bool first =
+    true;
+
+
+  for (
+    int i = 0;
+    i < count;
+    i++
+  ) {
+
+    String ssid =
+      WiFi.SSID(i);
+
+
+    if (
+      ssid.length() == 0
+    ) {
+
+      continue;
+    }
+
+
+    // --------------------------------------------------------
+    // Escape quotes and backslashes
+    // --------------------------------------------------------
+
+    ssid.replace(
+      "\\",
+      "\\\\"
+    );
+
+    ssid.replace(
+      "\"",
+      "\\\""
+    );
+
+
+    if (!first) {
+
+      json += ",";
+
+    }
+
+    json += "\"";
+    json += ssid;
+    json += "\"";
+
+
+    first = false;
+  }
+
+
+  json += "]}";
+
+
+  WiFi.scanDelete();
+
+
+  server.send(
+    200,
+    "application/json",
+    json
+  );
+}
+
+
+// ============================================================
+// HANDLE SAVE
+// ============================================================
+
+void handleSave() {
+
+  Serial.println();
+  Serial.println(
+    "Saving Wi-Fi configuration..."
+  );
+
+
+  bool atLeastOne =
+    false;
+
+
+  for (
+    int i = 0;
+    i < MAX_WIFI;
+    i++
+  ) {
+
+    String ssidArg =
+      "ssid" + String(i);
+
+    String passArg =
+      "pass" + String(i);
+
+
+    savedSSID[i] =
+      server.arg(
+        ssidArg
+      );
+
+    savedPASS[i] =
+      server.arg(
+        passArg
+      );
+
+
+    savedSSID[i].trim();
+
+
+    if (
+      savedSSID[i].length() > 0
+    ) {
+
+      atLeastOne =
+        true;
+
+      Serial.print(
+        "Wi-Fi "
+      );
+
+      Serial.print(
+        i + 1
+      );
+
+      Serial.print(
+        ": "
+      );
+
+      Serial.println(
+        savedSSID[i]
+      );
+    }
+  }
+
+
+  if (!atLeastOne) {
+
+    server.send(
+      400,
+      "text/plain",
+      "Please add at least one Wi-Fi network."
+    );
+
+    return;
+  }
+
+
+  saveWiFiCredentials();
+
+
+  server.send(
+    200,
+    "text/plain",
+    "Wi-Fi settings saved. ESP32 is connecting..."
+  );
+
+
+  delay(1000);
+
+
+  stopSetupPortal();
+
+
+  WiFi.mode(
+    WIFI_STA
+  );
+
+
+  if (
+    connectToSavedWiFi()
+  ) {
+
+    setupMQTT();
+
+    connectMQTT();
+
+  }
+
+}
+
+
+// ============================================================
+// MQTT SETUP
+// ============================================================
+
+void setupMQTT() {
+
+  Serial.println();
+  Serial.println(
+    "Configuring MQTT..."
+  );
+
+
+  // HiveMQ TLS
+  // Certificate validation can be added later.
+
+  espClient.setInsecure();
+
+
+  mqttClient.setServer(
+    mqtt_server,
+    mqtt_port
+  );
+
+
+  mqttClient.setCallback(
+    mqttCallback
+  );
+
+
+  mqttClient.setBufferSize(
+    512
+  );
+
+
+  Serial.println(
+    "MQTT system ready"
+  );
+}
+
+
+// ============================================================
+// MQTT CONNECT
+// ============================================================
+
+bool connectMQTT() {
+
+  if (
+    WiFi.status() !=
+    WL_CONNECTED
+  ) {
+
+    return false;
+  }
+
+
+  Serial.println();
+  Serial.println(
+    "Connecting to HiveMQ Cloud..."
+  );
+
+
+  uint64_t chipID =
+    ESP.getEfuseMac();
+
+
+  char clientID[40];
+
+
+  snprintf(
+    clientID,
+    sizeof(clientID),
+    "ESP32-C3-RX-%04X%08X",
+    (uint16_t)(chipID >> 32),
+    (uint32_t)chipID
+  );
+
+
+  Serial.print(
+    "MQTT Client ID: "
+  );
+
+  Serial.println(
+    clientID
+  );
+
+
+  if (
+    mqttClient.connect(
+      clientID,
+      mqtt_user,
+      mqtt_pass
+    )
+  ) {
+
+    Serial.println(
+      "MQTT CONNECTED!"
+    );
+
+
+    // --------------------------------------------------------
+    // Subscribe to relay topics
+    // --------------------------------------------------------
+
+    for (
+      int i = 0;
+      i < 4;
+      i++
+    ) {
+
+      if (
+        mqttClient.subscribe(
+          relayTopics[i]
+        )
+      ) {
+
+        Serial.print(
+          "Subscribed: "
+        );
+
+        Serial.println(
+          relayTopics[i]
+        );
+      }
+    }
+
+
+    // --------------------------------------------------------
+    // Publish current sensor data
+    // --------------------------------------------------------
+
+    if (
+      sht30Available
+    ) {
+
+      publishSensorData();
+    }
+
+
+    return true;
+  }
+
+
+  Serial.print(
+    "MQTT FAILED, state = "
+  );
+
+  Serial.println(
+    mqttClient.state()
+  );
+
+
+  return false;
+}
+
+
+// ============================================================
+// MQTT CALLBACK
+// ============================================================
+
+void mqttCallback(
+  char* topic,
+  byte* payload,
+  unsigned int length
+) {
+
+  String message =
+    "";
+
+
+  for (
+    unsigned int i = 0;
+    i < length;
+    i++
+  ) {
+
+    message +=
+      (char)payload[i];
+  }
+
+
+  message.trim();
+
+
+  Serial.println();
+  Serial.println(
+    "========== MQTT MESSAGE =========="
+  );
+
+
+  Serial.print(
+    "Topic: "
+  );
+
+  Serial.println(
+    topic
+  );
+
+
+  Serial.print(
+    "Message: "
+  );
+
+  Serial.println(
+    message
+  );
+
+
+  // ----------------------------------------------------------
+  // RELAY COMMANDS
+  // ----------------------------------------------------------
+
+  for (
+    int i = 0;
+    i < 4;
+    i++
+  ) {
+
+    if (
+      strcmp(
+        topic,
+        relayTopics[i]
+      ) == 0
+    ) {
+
+      if (
+        message.equalsIgnoreCase(
+          "ON"
+        )
+      ) {
+
+        relayWrite(
+          i,
+          true
+        );
+      }
+
+      else if (
+        message.equalsIgnoreCase(
+          "OFF"
+        )
+      ) {
+
+        relayWrite(
+          i,
+          false
+        );
+      }
+
+      else {
+
+        Serial.println(
+          "Unknown relay command"
+        );
+      }
+
+
+      break;
+    }
+  }
+
+
+  Serial.println(
+    "=================================="
+  );
+}
+
+
+// ============================================================
+// RELAY WRITE
+// ============================================================
+
+void relayWrite(
+  int index,
+  bool state
+) {
+
+  if (
+    index < 0 ||
+    index >= 4
+  ) {
+
+    return;
+  }
+
+
+  // ----------------------------------------------------------
+  // ACTIVE LOW RELAY
+  //
+  // ON  = LOW
+  // OFF = HIGH
+  // ----------------------------------------------------------
+
+  digitalWrite(
+    relayPins[index],
+    state
+      ? LOW
+      : HIGH
+  );
+
+
+  Serial.print(
+    "Relay "
+  );
+
+  Serial.print(
+    index + 1
+  );
+
+  Serial.print(
+    " -> "
+  );
+
+  Serial.println(
+    state
+      ? "ON"
+      : "OFF"
+  );
+}
+
+
+// ============================================================
+// PUBLISH SHT30 DATA
+// ============================================================
+
+void publishSensorData() {
+
+  if (
+    !sht30Available
+  ) {
+
+    return;
+  }
+
+
+  if (
+    !mqttClient.connected()
+  ) {
+
+    return;
+  }
+
+
+  float temperature =
+    sht30.readTemperature();
+
+
+  float humidity =
+    sht30.readHumidity();
+
+
+  if (
+    isnan(temperature) ||
+    isnan(humidity)
+  ) {
+
+    Serial.println(
+      "SHT30 reading failed"
+    );
+
+    return;
+  }
+
+
+  char tempString[16];
+
+  char humidityString[16];
+
+
+  dtostrf(
+    temperature,
+    1,
+    2,
+    tempString
+  );
+
+
+  dtostrf(
+    humidity,
+    1,
+    2,
+    humidityString
+  );
+
+
+  bool tempOK =
+    mqttClient.publish(
+      temperatureTopic,
+      tempString
+    );
+
+
+  bool humidityOK =
+    mqttClient.publish(
+      humidityTopic,
+      humidityString
+    );
+
+
+  Serial.println();
+  Serial.println(
+    "========== SENSOR =========="
+  );
+
+
+  Serial.print(
+    "Temperature: "
+  );
+
+  Serial.print(
+    temperature
+  );
+
+  Serial.println(
+    " °C"
+  );
+
+
+  Serial.print(
+    "Humidity: "
+  );
+
+  Serial.print(
+    humidity
+  );
+
+  Serial.println(
+    " %"
+  );
+
+
+  Serial.print(
+    "Temperature Publish: "
+  );
+
+  Serial.println(
+    tempOK
+      ? "SUCCESS"
+      : "FAILED"
+  );
+
+
+  Serial.print(
+    "Humidity Publish: "
+  );
+
+  Serial.println(
+    humidityOK
+      ? "SUCCESS"
+      : "FAILED"
+  );
+
+
+  Serial.println(
+    "============================"
+  );
+}
+
+
+// ============================================================
+// SETUP BUTTON
+// ============================================================
+
+void checkSetupButton() {
+
+  bool buttonState =
+    digitalRead(
+      SETUP_BUTTON_PIN
+    );
+
+
+  if (
+    buttonState == HIGH &&
+    lastButtonState == LOW
+  ) {
+
+    Serial.println();
+    Serial.println(
+      "SETUP BUTTON PRESSED"
+    );
+
+
+    // --------------------------------------------------------
+    // If already in setup mode, close it
+    // --------------------------------------------------------
+
+    if (setupMode) {
+
+      Serial.println(
+        "Exiting setup mode..."
+      );
+
+
+      stopSetupPortal();
+
+
+      WiFi.mode(
+        WIFI_STA
+      );
+
+
+      connectToSavedWiFi();
+
+
+      if (
+        WiFi.status() ==
+        WL_CONNECTED
+      ) {
+
+        setupMQTT();
+
+        connectMQTT();
+      }
+
+    }
+
+    else {
+
+      Serial.println(
+        "Opening setup portal..."
+      );
+
+
+      if (
+        mqttClient.connected()
+      ) {
+
+        mqttClient.disconnect();
+      }
+
+
+      startSetupPortal();
+    }
+  }
+
+
+  lastButtonState =
+    buttonState;
+}
+
+
+// ============================================================
+// SETUP
+// ============================================================
+
+void setup() {
+
+  Serial.begin(
+    115200
+  );
+
+
+  delay(1000);
+
+
+  Serial.println();
+  Serial.println(
+    "======================================"
+  );
+
+  Serial.println(
+    " ESP32-C3 RELAY + SHT30 + MQTT"
+  );
+
+  Serial.println(
+    " 5-WIFI LIVE SSID CONFIGURATION"
+  );
+
+  Serial.println(
+    "======================================"
+  );
+
+
+  // ==========================================================
+  // LED
+  // ==========================================================
+
+  pinMode(
+    LED_PIN,
+    OUTPUT
+  );
+
+
+  digitalWrite(
+    LED_PIN,
+    LOW
+  );
+
+
+  // ==========================================================
+  // RELAYS
+  // ==========================================================
+
+  for (
+    int i = 0;
+    i < 4;
+    i++
+  ) {
+
+    pinMode(
+      relayPins[i],
+      OUTPUT
+    );
+
+
+    // Force relay OFF
+    relayWrite(
+      i,
+      false
+    );
+  }
+
+
+  Serial.println(
+    "All relays OFF"
+  );
+
+
+  // ==========================================================
+  // SETUP BUTTON
+  // ==========================================================
+
+  pinMode(
+    SETUP_BUTTON_PIN,
+    INPUT_PULLDOWN
+  );
+
+
+  // ==========================================================
+  // SHT30
+  // ==========================================================
+
+  Serial.println();
+  Serial.println(
+    "Starting SHT30..."
+  );
+
+
+  Wire.begin(
+    SHT30_SDA_PIN,
+    SHT30_SCL_PIN
+  );
+
+
+  delay(100);
+
+
+  if (
+    sht30.begin(
+      0x44
+    )
+  ) {
+
+    sht30Available =
+      true;
+
+
+    Serial.println(
+      "SHT30 FOUND at 0x44"
+    );
+  }
+
+  else {
+
+    sht30Available =
+      false;
+
+
+    Serial.println(
+      "SHT30 NOT FOUND"
+    );
+
+    Serial.println(
+      "Check SDA GPIO4"
+    );
+
+    Serial.println(
+      "Check SCL GPIO5"
+    );
+  }
+
+
+  // ==========================================================
+  // LOAD SAVED WIFI
+  // ==========================================================
+
+  loadWiFiCredentials();
+
+
+  bool wifiConnected =
+    false;
+
+
+  // ==========================================================
+  // TRY SAVED WIFI
+  // ==========================================================
+
+  for (
+    int i = 0;
+    i < MAX_WIFI;
+    i++
+  ) {
+
+    if (
+      savedSSID[i].length() == 0
+    ) {
+
+      continue;
+    }
+
+
+    if (
+      connectToSingleWiFi(
+        savedSSID[i],
+        savedPASS[i]
+      )
+    ) {
+
+      wifiConnected =
+        true;
+
+      break;
+    }
+  }
+
+
+  // ==========================================================
+  // NO WIFI
+  // ==========================================================
+
+  if (!wifiConnected) {
+
+    Serial.println();
+    Serial.println(
+      "No saved Wi-Fi connected."
+    );
+
+
+    // Automatically open setup portal
+    startSetupPortal();
+
+  }
+
+  else {
+
+    // ========================================================
+    // WIFI CONNECTED
+    // ========================================================
+
+    Serial.println();
+    Serial.println(
+      "Wi-Fi connected."
+    );
+
+
+    setupMQTT();
+
+
+    // ========================================================
+    // MQTT
+    // ========================================================
+
+    connectMQTT();
+  }
+}
+
+
+// ============================================================
+// LOOP
+// ============================================================
+
+void loop() {
+
+  // ==========================================================
+  // SETUP MODE
+  // ==========================================================
+
+  if (setupMode) {
+
+    dnsServer.processNextRequest();
+
+    server.handleClient();
+
+
+    updateLED();
+
+
+    // --------------------------------------------------------
+    // 120 SECOND TIMEOUT
+    // --------------------------------------------------------
+
+    if (
+      millis() - setupStartTime >=
+      SETUP_TIMEOUT
+    ) {
+
+      Serial.println();
+      Serial.println(
+        "Setup mode timeout."
+      );
+
+
+      stopSetupPortal();
+
+
+      WiFi.mode(
+        WIFI_STA
+      );
+
+
+      if (
+        connectToSavedWiFi()
+      ) {
+
+        setupMQTT();
+
+        connectMQTT();
+      }
+    }
+
+
+    delay(5);
+
+    return;
+  }
+
+
+  // ==========================================================
+  // SETUP BUTTON
+  // ==========================================================
+
+  checkSetupButton();
+
+
+  // ==========================================================
+  // WIFI
+  // ==========================================================
+
+  if (
+    WiFi.status() !=
+    WL_CONNECTED
+  ) {
+
+    // LED OFF
+    digitalWrite(
+      LED_PIN,
+      LOW
+    );
+
+
+    if (
+      millis() - lastWiFiAttempt >=
+      WIFI_RETRY_INTERVAL
+    ) {
+
+      lastWiFiAttempt =
+        millis();
+
+
+      Serial.println(
+        "Wi-Fi disconnected. Trying saved networks..."
+      );
+
+
+      if (
+        connectToSavedWiFi()
+      ) {
+
+        setupMQTT();
+
+        connectMQTT();
+      }
+    }
+
+
+    delay(20);
+
+    return;
+  }
+
+
+  // ==========================================================
+  // WIFI CONNECTED LED
+  // ==========================================================
+
+  updateLED();
+
+
+  // ==========================================================
+  // MQTT RECONNECT
+  // ==========================================================
+
+  if (
+    !mqttClient.connected()
+  ) {
+
+    if (
+      millis() - lastMQTTAttempt >=
+      MQTT_RETRY_INTERVAL
+    ) {
+
+      lastMQTTAttempt =
+        millis();
+
+
+      connectMQTT();
+    }
+  }
+
+
+  // ==========================================================
+  // MQTT LOOP
+  // ==========================================================
+
+  mqttClient.loop();
+
+
+  // ==========================================================
+  // SHT30 EVERY 10 SECONDS
+  // ==========================================================
+
+  if (
+    millis() - lastSensorRead >=
+    sensorInterval
+  ) {
+
+    lastSensorRead =
+      millis();
+
+
+    publishSensorData();
+  }
+
+
+  delay(10);
+}
